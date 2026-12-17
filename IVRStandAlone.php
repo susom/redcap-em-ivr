@@ -11,6 +11,58 @@ class IVRStandAlone extends \ExternalModules\AbstractExternalModule {
     // Fields in ACCESS CODE Project -> self::VAR
     const FIELD_ACCESS_CODE         = '123';
 
+    // Audio types Twilio <Play> accepts. getEdocAsset.php serves only these.
+    const AUDIO_MIME_TYPES = [
+        'mp3'  => 'audio/mpeg',
+        'wav'  => 'audio/wav',
+        'aif'  => 'audio/aiff',
+        'aiff' => 'audio/aiff',
+        'aifc' => 'audio/x-aifc',
+        'gsm'  => 'audio/x-gsm',
+        'ulaw' => 'audio/basic',
+    ];
+
+    /**
+     * HMAC that ties a temp file name to this module and this REDCap install ($salt from database.php).
+     */
+    public function signTempAsset(string $name): string
+    {
+        $secret = $GLOBALS['salt'] ?? '';
+        if ($secret === '') {
+            throw new \Exception('Cannot sign IVR audio URLs: REDCap $salt is not set');
+        }
+        return hash_hmac('sha256', $this->PREFIX . '|' . $name, $secret);
+    }
+
+    /**
+     * Resolve a signed temp-file request from getEdocAsset.php.
+     * Returns the absolute path, or null when the name, signature, type or location is not acceptable.
+     */
+    public function resolveSignedTempAsset(string $name, string $sig): ?string
+    {
+        if ($name === '' || $sig === '' || $name !== basename($name) || strpos($name, "\0") !== false) {
+            return null;
+        }
+        try {
+            if (!hash_equals($this->signTempAsset($name), $sig)) {
+                return null;
+            }
+        } catch (\Exception $e) {
+            return null;
+        }
+        $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+        if (!isset(self::AUDIO_MIME_TYPES[$ext])) {
+            return null;
+        }
+        $path = $this->framework->getSafePath($name, APP_PATH_TEMP);
+        return is_file($path) ? $path : null;
+    }
+
+    public function getAudioMimeType(string $path): string
+    {
+        return self::AUDIO_MIME_TYPES[strtolower(pathinfo($path, PATHINFO_EXTENSION))] ?? 'application/octet-stream';
+    }
+
     // Private vars $this->var
     private   $script_instrument, $ivr_language, $ivr_voice;
 
@@ -491,26 +543,19 @@ class IVRStandAlone extends \ExternalModules\AbstractExternalModule {
     */
     function getEdocAssetUrl($file_info, $hard_domain=""){
         $doc_id         = $file_info["doc_id"];
-        $mime_type      = $file_info["mime_type"];
 
-        // Dont need
-        // $stored_name    = $file_info["stored_name"];
-        // $doc_name       = $file_info["doc_name"];
-        // $doc_size       = $file_info["doc_size"];
-        // $file_extension = $file_info["file_extension"];
-        // $stored_date    = $file_info["stored_date"];
-
-        $doc_temp_path      = \Files::copyEdocToTemp($doc_id, false, true);
+        // Copy the audio edoc to REDCap's temp folder. The random prefix keeps the temp name unguessable.
+        $doc_temp_path      = \Files::copyEdocToTemp($doc_id, true, true);
+        if (empty($doc_temp_path)) {
+            return false;
+        }
         // TODO NEED TO UNLINK THE TEMP FILE PATH
         // MAYBE PASS IN ARRAY WITH Call_vars and delete on hang up ?
-        // unlink($doc_temp_path);
 
-        $qs = array(
-             "mime_type=$mime_type"
-            ,"doc_temp_path=$doc_temp_path"
-        );
-
-        $getEdocAsset   = "getEdocAsset.php?" . implode("&",$qs);
+        // getEdocAsset.php is a no-auth page (Twilio fetches the audio), so the URL carries only the
+        // temp file's base name plus an HMAC over it. getEdocAsset.php serves nothing else.
+        $name           = basename($doc_temp_path);
+        $getEdocAsset   = "getEdocAsset.php?f=" . rawurlencode($name) . "&sig=" . $this->signTempAsset($name);
         $audio_file     = $this->framework->getUrl($getEdocAsset , true, true);
 
         if(!empty($hard_domain)){
